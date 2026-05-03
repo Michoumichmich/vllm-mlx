@@ -35,6 +35,7 @@ class ModelSpec:
     stream_interval: int = 1
     max_tokens: int = 32768
     force_mllm: bool = False
+    disable_mllm: bool = False
     mtp: bool = False
     prefill_step_size: int = 2048
     specprefill_enabled: bool = False

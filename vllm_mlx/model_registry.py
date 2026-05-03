@@ -110,6 +110,7 @@ class RegistryServeDefaults:
 
     continuous_batching: bool
     force_mllm: bool
+    disable_mllm: bool
     enable_mtp: bool
     prefill_step_size: int
     specprefill_enabled: bool
@@ -149,6 +150,7 @@ class RegisteredModel:
     preload: bool = False
     continuous_batching: bool | None = None
     force_mllm: bool | None = None
+    disable_mllm: bool | None = None
     enable_mtp: bool | None = None
     prefill_step_size: int | None = None
     specprefill_enabled: bool | None = None
@@ -168,6 +170,7 @@ class ResolvedModelConfig:
     resolved_source: str
     continuous_batching: bool
     force_mllm: bool
+    disable_mllm: bool
     enable_mtp: bool
     prefill_step_size: int
     specprefill_enabled: bool
@@ -337,12 +340,20 @@ def load_registry_config(
             int(float(estimated) * (1024**3)) if estimated is not None else None
         )
 
+        force_mllm_val = item.get("mllm")
+        disable_mllm_val = item.get("text_only")
+        if force_mllm_val and disable_mllm_val:
+            raise ValueError(
+                f"Model '{name}': 'mllm' and 'text_only' are mutually exclusive"
+            )
+
         registry[name] = RegisteredModel(
             name=name,
             source=str(source),
             preload=bool(item.get("preload", False)),
             continuous_batching=item.get("continuous_batching"),
-            force_mllm=item.get("mllm"),
+            force_mllm=force_mllm_val,
+            disable_mllm=disable_mllm_val,
             enable_mtp=item.get("enable_mtp"),
             prefill_step_size=item.get("prefill_step_size"),
             specprefill_enabled=item.get("specprefill"),
@@ -786,12 +797,14 @@ class ModelManager:
                 scheduler_config=config.scheduler_config,
                 stream_interval=config.stream_interval,
                 force_mllm=config.force_mllm,
+                disable_mllm=config.disable_mllm,
                 gpu_memory_utilization=config.gpu_memory_utilization,
             )
         else:
             engine = SimpleEngine(
                 model_name=config.resolved_source,
                 force_mllm=config.force_mllm,
+                disable_mllm=config.disable_mllm,
                 mtp=config.enable_mtp,
                 prefill_step_size=config.prefill_step_size,
                 specprefill_enabled=config.specprefill_enabled,
@@ -810,10 +823,16 @@ class ModelManager:
         source = entry.source
         if Path(source).exists():
             return source
+        disable_mllm = (
+            entry.disable_mllm
+            if entry.disable_mllm is not None
+            else self._defaults.disable_mllm
+        )
+        auto_mllm = is_mllm_model(source) or bool(entry.force_mllm)
         downloaded = ensure_model_downloaded(
             source,
             config=self._defaults.download_config,
-            is_mllm=is_mllm_model(source) or bool(entry.force_mllm),
+            is_mllm=auto_mllm and not disable_mllm,
         )
         return str(downloaded)
 
@@ -866,6 +885,15 @@ class ModelManager:
             if entry.force_mllm is not None
             else self._defaults.force_mllm
         )
+        disable_mllm = (
+            entry.disable_mllm
+            if entry.disable_mllm is not None
+            else self._defaults.disable_mllm
+        )
+        if force_mllm and disable_mllm:
+            raise ValueError(
+                f"Model '{entry.name}': force_mllm and disable_mllm cannot both be true"
+            )
         enable_mtp = (
             entry.enable_mtp
             if entry.enable_mtp is not None
@@ -913,6 +941,7 @@ class ModelManager:
             resolved_source=resolved_source,
             continuous_batching=continuous_batching,
             force_mllm=force_mllm,
+            disable_mllm=disable_mllm,
             enable_mtp=enable_mtp,
             prefill_step_size=prefill_step_size,
             specprefill_enabled=specprefill_enabled,

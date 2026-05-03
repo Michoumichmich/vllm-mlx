@@ -181,7 +181,7 @@ def serve_command(args):
         ensure_model_downloaded(
             args.model,
             config=download_config,
-            is_mllm=is_mllm_model(args.model),
+            is_mllm=is_mllm_model(args.model) and not getattr(args, "text_only", False),
         )
         if args.lazy_load_model:
             print(f"Registering model for lazy load: {args.model}")
@@ -298,6 +298,7 @@ def serve_command(args):
         defaults = RegistryServeDefaults(
             continuous_batching=args.continuous_batching,
             force_mllm=getattr(args, "mllm", False),
+            disable_mllm=getattr(args, "text_only", False),
             enable_mtp=args.enable_mtp,
             prefill_step_size=args.prefill_step_size,
             specprefill_enabled=args.specprefill,
@@ -321,6 +322,7 @@ def serve_command(args):
             max_tokens=args.max_tokens,
             max_request_tokens=max_request_tokens,
             force_mllm=getattr(args, "mllm", False),
+            disable_mllm=getattr(args, "text_only", False),
             gpu_memory_utilization=args.gpu_memory_utilization,
             served_model_name=args.served_model_name,
             trust_remote_code=trust_remote_code,
@@ -1305,11 +1307,22 @@ Examples:
             f"Options: {', '.join(reasoning_choices)}."
         ),
     )
-    # Multimodal option
-    serve_parser.add_argument(
+    # Multimodal option (mutually exclusive: force MLLM on vs force text-only off)
+    serve_mllm_group = serve_parser.add_mutually_exclusive_group()
+    serve_mllm_group.add_argument(
         "--mllm",
         action="store_true",
         help="Force load model as multimodal (vision) even if name doesn't match auto-detection patterns",
+    )
+    serve_mllm_group.add_argument(
+        "--text-only",
+        action="store_true",
+        dest="text_only",
+        help=(
+            "Force load model as text-only even if name/config match MLLM auto-detection "
+            "(e.g. loading a Qwen3.5 VLM without its vision tower). Skips the MLLM engine "
+            "and drops vision weights via strict=False."
+        ),
     )
     serve_parser.add_argument(
         "--trust-remote-code",

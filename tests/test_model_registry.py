@@ -69,6 +69,7 @@ def _defaults() -> RegistryServeDefaults:
     return RegistryServeDefaults(
         continuous_batching=False,
         force_mllm=False,
+        disable_mllm=False,
         enable_mtp=False,
         prefill_step_size=2048,
         specprefill_enabled=False,

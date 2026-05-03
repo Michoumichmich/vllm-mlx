@@ -117,6 +117,7 @@ class SimpleEngine(BaseEngine):
         trust_remote_code: bool = False,
         enable_cache: bool = True,
         force_mllm: bool = False,
+            disable_mllm: bool = False,
         mtp: bool = False,
         mtp_num_draft_tokens: int = 1,
         prefill_step_size: int = 2048,
@@ -134,6 +135,8 @@ class SimpleEngine(BaseEngine):
             trust_remote_code: Whether to trust remote code
             enable_cache: Enable VLM cache for multimodal models
             force_mllm: Force loading as MLLM even if not auto-detected
+            disable_mllm: Force loading as text-only even if auto-detected as MLLM
+                (ignored when force_mllm=True; drops vision weights via strict=False)
             mtp: Enable native MTP speculative decoding (model must have MTP head)
             mtp_num_draft_tokens: Draft tokens per speculative MTP step
             prefill_step_size: Chunk size for prompt prefill processing (default: 2048)
@@ -143,11 +146,15 @@ class SimpleEngine(BaseEngine):
             specprefill_draft_model: Path to small draft model for importance scoring
             max_kv_size: Maximum KV cache size per sequence (0 = unbounded)
         """
+        if force_mllm and disable_mllm:
+            raise ValueError("force_mllm and disable_mllm are mutually exclusive")
         self._model_name = model_name
         self._created_at = time.time()
         self._trust_remote_code = trust_remote_code
         self._enable_cache = enable_cache
-        self._is_mllm = force_mllm or is_mllm_model(model_name)
+        self._is_mllm = force_mllm or (
+                is_mllm_model(model_name) and not disable_mllm
+        )
         self._mtp = mtp
         self._mtp_num_draft_tokens = mtp_num_draft_tokens
         self._prefill_step_size = prefill_step_size

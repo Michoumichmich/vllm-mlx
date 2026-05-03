@@ -189,6 +189,7 @@ class BatchedEngine(BaseEngine):
         scheduler_config: Any | None = None,
         stream_interval: int = 1,
         force_mllm: bool = False,
+            disable_mllm: bool = False,
         gpu_memory_utilization: float = 0.90,
     ):
         """
@@ -200,16 +201,22 @@ class BatchedEngine(BaseEngine):
             scheduler_config: Optional scheduler configuration
             stream_interval: Tokens to batch before streaming (1=every token)
             force_mllm: Force loading as MLLM even if not auto-detected
+            disable_mllm: Force loading as text-only even if auto-detected as MLLM
+                (ignored when force_mllm=True; drops vision weights via strict=False)
             gpu_memory_utilization: Fraction of device memory for Metal allocation
                 limit and emergency threshold (0.0-1.0, default 0.90)
         """
+        if force_mllm and disable_mllm:
+            raise ValueError("force_mllm and disable_mllm are mutually exclusive")
         self._model_name = model_name
         self._created_at = time.time()
         self._trust_remote_code = trust_remote_code
         self._scheduler_config = scheduler_config
         self._stream_interval = stream_interval
         self._gpu_memory_utilization = gpu_memory_utilization
-        self._is_mllm = force_mllm or is_mllm_model(model_name)
+        self._is_mllm = force_mllm or (
+                is_mllm_model(model_name) and not disable_mllm
+        )
 
         self._model = None
         self._processor = None  # For MLLM

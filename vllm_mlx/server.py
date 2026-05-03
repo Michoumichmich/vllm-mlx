@@ -194,6 +194,7 @@ _metrics_enabled = False
 _max_audio_upload_bytes: int = DEFAULT_MAX_AUDIO_UPLOAD_BYTES
 _max_tts_input_chars: int = DEFAULT_MAX_TTS_INPUT_CHARS
 _force_mllm_model: bool = False
+_disable_mllm_model: bool = False
 _default_thinking_token_budget: int | None = (
     None  # Set via --default-thinking-token-budget
 )
@@ -864,18 +865,21 @@ async def _stream_with_model_context(
 
 
 def _build_tool_parser(engine: BaseEngine | None):
-    """Create a fresh tool parser instance for a single request/stream."""
+    """Create a fresh tool parser instance for a single request/stream.
+
+    Always returns a brand-new instance so that per-stream state (open-tag
+    tracking, accumulated buffers, tool-call IDs) cannot leak between
+    concurrent requests under continuous batching.
+    """
     if not _enable_auto_tool_choice or not _tool_call_parser:
         return None
 
-    if _tool_parser_instance is not None:
-        if hasattr(_tool_parser_instance, "reset"):
-            _tool_parser_instance.reset()
-        return _tool_parser_instance
-
     parser_cls = ToolParserManager.get_tool_parser(_tool_call_parser)
-    tokenizer = getattr(engine, "tokenizer", None) if engine is not None else None
-    return parser_cls(tokenizer)
+    tokenizer = _get_engine_tokenizer(engine if engine is not None else _engine)
+    parser = parser_cls(tokenizer)
+    if hasattr(parser, "reset"):
+        parser.reset()
+    return parser
 
 
 def _build_reasoning_parser(engine: BaseEngine | None = None):
@@ -1005,6 +1009,7 @@ def _build_engine(spec: ModelSpec) -> BaseEngine:
             scheduler_config=spec.scheduler_config,
             stream_interval=spec.stream_interval,
             force_mllm=spec.force_mllm,
+            disable_mllm=spec.disable_mllm,
         )
 
     from .engine.simple import SimpleEngine
@@ -1016,6 +1021,7 @@ def _build_engine(spec: ModelSpec) -> BaseEngine:
     return SimpleEngine(
         model_name=spec.model_name,
         force_mllm=spec.force_mllm,
+        disable_mllm=spec.disable_mllm,
         mtp=spec.mtp,
         prefill_step_size=spec.prefill_step_size,
         specprefill_enabled=spec.specprefill_enabled,
@@ -2221,32 +2227,25 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
             sequence += 1
         return events
 
-    if _reasoning_parser:
-        _reasoning_parser.reset_state()
+    # Per-request parser instance — global singleton would be corrupted by
+    # interleaved streams under continuous batching.
+    reasoning_parser = _build_reasoning_parser(engine) if _reasoning_parser else None
 
-    global _tool_parser_instance
     tool_parser = None
     tool_accumulated_text = ""
     tool_markup_possible = False
     if _enable_auto_tool_choice and _tool_call_parser:
-        if _tool_parser_instance is None:
-            try:
-                parser_cls = ToolParserManager.get_tool_parser(_tool_call_parser)
-                tokenizer = None
-                if _engine is not None and hasattr(_engine, "_tokenizer"):
-                    tokenizer = _engine._tokenizer
-                _tool_parser_instance = parser_cls(tokenizer)
-                logger.info(
-                    "Initialized tool call parser for responses streaming: %s",
-                    _tool_call_parser,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to init tool parser for responses streaming: %s", e
-                )
-        if _tool_parser_instance is not None:
-            tool_parser = _tool_parser_instance
-            tool_parser.reset()
+        try:
+            parser_cls = ToolParserManager.get_tool_parser(_tool_call_parser)
+            tokenizer = _get_engine_tokenizer(engine if engine is not None else _engine)
+            tool_parser = parser_cls(tokenizer)
+            if hasattr(tool_parser, "reset"):
+                tool_parser.reset()
+        except Exception as e:
+            logger.warning(
+                "Failed to init tool parser for responses streaming: %s", e
+            )
+            tool_parser = None
 
     async for output in engine.stream_chat(messages=messages, **chat_kwargs):
         last_output = output
@@ -2263,8 +2262,8 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         previous_text = raw_accumulated_text
         raw_accumulated_text += delta_text
 
-        if _reasoning_parser:
-            delta_msg = _reasoning_parser.extract_reasoning_streaming(
+        if reasoning_parser:
+            delta_msg = reasoning_parser.extract_reasoning_streaming(
                 previous_text, raw_accumulated_text, delta_text
             )
             if delta_msg is None:
@@ -2623,9 +2622,12 @@ def _get_streaming_tool_parser(
     Uses the configured parser when auto tool choice is enabled, otherwise falls
     back to the generic auto parser so streaming still matches the generic
     non-streaming tool parsing behavior.
-    """
-    global _tool_parser_instance
 
+    A fresh parser instance is returned per call. Tool parsers carry per-stream
+    state machines (open-tag tracking, accumulated buffers, etc.); reusing the
+    global singleton across concurrent streaming requests under continuous
+    batching corrupts that state and leaks tokens between streams.
+    """
     if request is None:
         return None
     if _tool_choice_disabled(request):
@@ -2634,17 +2636,18 @@ def _get_streaming_tool_parser(
     tokenizer = _get_engine_tokenizer(engine if engine is not None else _engine)
 
     if _enable_auto_tool_choice and _tool_call_parser:
-        if _tool_parser_instance is None:
-            try:
-                _get_or_init_tool_parser(engine)
-            except Exception as e:
-                logger.warning(
-                    "Failed to init tool parser for streaming: %s",
-                    _sanitize_log_text(e, limit=500),
-                )
-                return None
-        _tool_parser_instance.reset()
-        return _tool_parser_instance
+        try:
+            parser_cls = ToolParserManager.get_tool_parser(_tool_call_parser)
+            parser = parser_cls(tokenizer)
+            if hasattr(parser, "reset"):
+                parser.reset()
+            return parser
+        except Exception as e:
+            logger.warning(
+                "Failed to init tool parser for streaming: %s",
+                _sanitize_log_text(e, limit=500),
+            )
+            return None
 
     if not getattr(request, "tools", None):
         return None
@@ -2652,7 +2655,8 @@ def _get_streaming_tool_parser(
     try:
         parser_cls = ToolParserManager.get_tool_parser("auto")
         parser = parser_cls(tokenizer)
-        parser.reset()
+        if hasattr(parser, "reset"):
+            parser.reset()
         return parser
     except Exception as e:
         logger.warning(f"Failed to init generic streaming tool parser: {e}")
@@ -2732,6 +2736,7 @@ def load_model(
     max_tokens: int = 32768,
     max_request_tokens: int = 32768,
     force_mllm: bool = False,
+        disable_mllm: bool = False,
     gpu_memory_utilization: float = 0.90,
     served_model_name: str | None = None,
     trust_remote_code: bool = False,
@@ -2756,6 +2761,8 @@ def load_model(
         max_tokens: Default max tokens for generation
         max_request_tokens: Maximum max_tokens accepted from API clients
         force_mllm: Force loading as MLLM even if not auto-detected
+        disable_mllm: Force loading as text-only even if auto-detected as MLLM
+            (mutually exclusive with force_mllm; drops vision weights via strict=False)
         trust_remote_code: Allow HuggingFace remote code execution during model/tokenizer loading
         mtp: Enable native MTP speculative decoding (SimpleEngine only)
         prefill_step_size: Chunk size for prompt prefill processing (default: 2048)
@@ -2773,7 +2780,7 @@ def load_model(
     global _engine, _model_manager, _model_name, _model_path, _default_max_tokens
     global _max_request_tokens, _tool_parser_instance, _warm_prompts_path
     global _default_model_key, _auto_unload_idle_seconds, _residency_manager
-    global _force_mllm_model, _lazy_load_model, _lifespan_active
+    global _force_mllm_model, _disable_mllm_model, _lazy_load_model, _lifespan_active
 
     _warm_prompts_path = warm_prompts_path
 
@@ -2783,6 +2790,8 @@ def load_model(
         raise ValueError("Max request tokens must be at least 1")
     if max_tokens > max_request_tokens:
         raise ValueError("Default max tokens cannot exceed max request tokens")
+    if force_mllm and disable_mllm:
+        raise ValueError("force_mllm and disable_mllm are mutually exclusive")
 
     if _lifespan_active:
         raise RuntimeError(
@@ -2823,6 +2832,7 @@ def load_model(
     _model_name = served_model_name or model_name
     _default_model_key = "default"
     _force_mllm_model = force_mllm
+    _disable_mllm_model = disable_mllm
     _auto_unload_idle_seconds = auto_unload_idle_seconds
     _lazy_load_model = lazy_load_model
     # Reset tool parser instance when model is reloaded (tokenizer may change)
@@ -2830,6 +2840,8 @@ def load_model(
 
     if force_mllm:
         logger.info("Force MLLM mode enabled via --mllm flag")
+    if disable_mllm:
+        logger.info("Text-only mode enabled via --text-only flag (MLLM auto-detect disabled)")
 
     if auto_unload_idle_seconds > 0 or lazy_load_model:
         spec = ModelSpec(
@@ -2840,6 +2852,7 @@ def load_model(
             stream_interval=stream_interval if use_batching else 1,
             max_tokens=max_tokens,
             force_mllm=force_mllm,
+            disable_mllm=disable_mllm,
             mtp=mtp,
             prefill_step_size=prefill_step_size,
             specprefill_enabled=specprefill_enabled,
@@ -2873,6 +2886,7 @@ def load_model(
             scheduler_config=scheduler_config,
             stream_interval=stream_interval,
             force_mllm=force_mllm,
+            disable_mllm=disable_mllm,
             gpu_memory_utilization=gpu_memory_utilization,
         )
         # BatchedEngine will be started in lifespan (uvicorn's event loop)
@@ -2891,6 +2905,7 @@ def load_model(
             model_name=model_name,
             trust_remote_code=trust_remote_code,
             force_mllm=force_mllm,
+            disable_mllm=disable_mllm,
             mtp=mtp,
             prefill_step_size=prefill_step_size,
             specprefill_enabled=specprefill_enabled,
@@ -3016,6 +3031,7 @@ async def health():
             or _force_mllm_model
             or (
                 _engine is None
+                and not _disable_mllm_model
                 and (_model_path or _model_name)
                 and is_mllm_model(_model_path or _model_name)
             )
@@ -5211,8 +5227,8 @@ async def _stream_anthropic_messages(
         "logits_processors"
     )
 
-    if use_reasoning:
-        _reasoning_parser.reset_state()
+    # Per-request parser instance — see stream_chat_completion for rationale.
+    reasoning_parser = _build_reasoning_parser(engine) if use_reasoning else None
 
     # Block index tracking: with reasoning parser we use index 0 for
     # thinking and index 1 for text; without parser, index 0 for text.
@@ -5297,7 +5313,7 @@ async def _stream_anthropic_messages(
             # Reasoning parser path
             previous_text = accumulated_text
             accumulated_text += filtered
-            delta_msg = _reasoning_parser.extract_reasoning_streaming(
+            delta_msg = reasoning_parser.extract_reasoning_streaming(
                 previous_text, accumulated_text, filtered
             )
 
@@ -5543,9 +5559,12 @@ async def stream_chat_completion(
     )
     think_prefix_sent = False
 
-    # Reset reasoning parser state for this stream
-    if _reasoning_parser:
-        _reasoning_parser.reset_state()
+    # Build a request-local reasoning parser. Reasoning parsers carry a
+    # per-stream state machine (pre_think -> thinking -> content), so the
+    # global singleton MUST NOT be shared across concurrent streams (e.g.
+    # under --continuous-batching). Sharing leaks reasoning tokens into
+    # the content stream of other in-flight requests.
+    reasoning_parser = _build_reasoning_parser(engine) if _reasoning_parser else None
 
     # Track accumulated text for reasoning parser
     accumulated_text = ""
@@ -5593,13 +5612,13 @@ async def stream_chat_completion(
 
             # Use reasoning parser if enabled (skip when enable_thinking=False)
             if (
-                _reasoning_parser
+                    reasoning_parser
                 and delta_text
                 and request.enable_thinking is not False
             ):
                 previous_text = accumulated_text
                 accumulated_text += delta_text
-                delta_msg = _reasoning_parser.extract_reasoning_streaming(
+                delta_msg = reasoning_parser.extract_reasoning_streaming(
                     previous_text, accumulated_text, delta_text
                 )
 
@@ -6122,6 +6141,7 @@ def main():
         max_tokens=args.max_tokens,
         max_request_tokens=args.max_request_tokens,
         force_mllm=args.mllm,
+        disable_mllm=getattr(args, "text_only", False),
         trust_remote_code=args.trust_remote_code,
         auto_unload_idle_seconds=args.auto_unload_idle_seconds,
         lazy_load_model=args.lazy_load_model,
@@ -6173,10 +6193,17 @@ Examples:
         default=8000,
         help="Port to bind to",
     )
-    parser.add_argument(
+    mllm_group = parser.add_mutually_exclusive_group()
+    mllm_group.add_argument(
         "--mllm",
         action="store_true",
         help="Force loading as MLLM (multimodal language model)",
+    )
+    mllm_group.add_argument(
+        "--text-only",
+        action="store_true",
+        dest="text_only",
+        help="Force loading as text-only even if auto-detected as MLLM",
     )
     parser.add_argument(
         "--trust-remote-code",
